@@ -1,0 +1,60 @@
+name: Daily ledger copy
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+concurrency: anchor
+
+jobs:
+  anchor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install opentimestamps-client==0.8.0
+
+      # Fails, and saves nothing, if the live ledger no longer matches an earlier copy.
+      - id: save
+        run: |
+          node verify.mjs --write
+          [ -z "$(git status --porcelain latest.json)" ] || echo "new=true" >> "$GITHUB_OUTPUT"
+
+      # Signed record of which workflow run made these files, kept in Sigstore's public log.
+      - uses: actions/attest@v4
+        if: steps.save.outputs.new == 'true'
+        with:
+          subject-path: |
+            latest.json
+            hashes.txt
+
+      - name: Timestamp new copies and complete earlier ones
+        run: |
+          for f in anchors/*.json; do
+            [ -f "$f.ots" ] || ots stamp "$f"
+          done
+          # Bitcoin confirmation takes a few hours, so recent proofs are completed on a later run.
+          for f in $(ls anchors/*.json.ots | tail -n 14); do
+            ots upgrade "$f" || true
+          done
+          rm -f anchors/*.bak
+
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add anchors latest.json hashes.txt
+          git diff --cached --quiet || { git commit -m "Ledger copy $(date -u +%F)"; git push; }
